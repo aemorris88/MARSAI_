@@ -9,22 +9,33 @@ params, ~2GB weights). We use it as the first VLA ablation baseline, replacing
 the Nemotron Nano 8B LLM backbone for action generation on the Go1 ground
 robots.
 
-Hardware target: RTX 4060 Ti 16GB (local edge, same machine as Ollama Nano).
-SmolVLA at fp16: ~2GB VRAM — easily fits alongside other processes.
+Hardware target: one CUDA GPU with >= 4 GB VRAM (HiPerGator L4, or the
+local RTX 4060 Ti). ~450M params in float32 is ~2 GB.
 
-Installation (run once):
-    pip install lerobot transformers accelerate pillow torch torchvision
+Installation (run once, in its OWN environment; LeRobot needs Python >= 3.12
+and transformers 5.x, which clashes with SpatialVLA's Python 3.10 / 4.47):
+    conda create -n smolvla_env python=3.12 -y
+    conda activate smolvla_env
+    pip install "lerobot[smolvla]"
 
-Model download (auto on first use, ~2GB):
-    The adapter fetches 'lerobot/smolvla-base' from HuggingFace Hub on first
-    call and caches under ~/.cache/huggingface/hub/.
+Model download (auto on first use, ~2 GB):
+    'lerobot/smolvla_base' from the Hugging Face Hub, cached under $HF_HOME.
+
+Inputs:
+    The observation is built from policy.config.input_features at load time,
+    so it always matches the checkpoint: every VISUAL feature (camera) gets the
+    frame (or a blank gray frame), every STATE feature gets zeros (MARSAI has
+    no arm joint state), and the instruction goes in "task". Inputs go through
+    LeRobot's pretrained pre-processor (tokenise + normalise).
 
 Action space mapping:
-    SmolVLA outputs continuous 7-DOF actions designed for robot arms.
-    We map its action vector to MARSAI's discrete nav directives:
-        action[0]  — x velocity component   → forward/backward
-        action[1]  — y velocity component   → strafe (unused for Go1)
-        action[6]  — gripper/wrist norm     → repurposed as confidence proxy
+    smolvla_base was pretrained on arm datasets; its action is joint-space
+    (the dimension is logged at startup). We map the NORMALISED action
+    (roughly [-1, 1], before un-normalisation) to MARSAI's nav directives:
+        action[0]        -> forward / back-off
+        action[yaw_idx]  -> rotate   (index 5, or dim-2 if dim <= 6)
+        action[-1]       -> confidence proxy (gripper channel)
+    The un-normalised action is also returned (vla_unnorm) for inspection.
 
     The mapping is intentionally simple for the ablation baseline — the goal
     is to measure whether VLA-style visual grounding improves task success rate
@@ -51,11 +62,11 @@ logger = logging.getLogger(__name__)
 
 
 # ── Action dimension mapping ──────────────────────────────────────────────────
-# SmolVLA 7-DOF output → MARSAI nav directive
-# [x_vel, y_vel, z_vel, roll, pitch, yaw_rate, gripper]
-ACTION_X_IDX     = 0   # forward velocity component
-ACTION_YAW_IDX   = 5   # yaw rate component
-ACTION_CONF_IDX  = 6   # gripper — repurposed as confidence proxy
+# Indices into the NORMALISED action vector. smolvla_base's action is
+# joint-space, so these are arbitrary-but-fixed choices, not physical axes.
+ACTION_X_IDX     = 0   # treated as forward component
+ACTION_YAW_IDX   = 5   # treated as yaw (falls back to dim-2 if dim <= 6)
+# confidence proxy = last channel (gripper on arm datasets)
 
 FORWARD_THRESHOLD  = 0.1   # action[0] > threshold → "move"
 ROTATE_THRESHOLD   = 0.15  # |action[5]| > threshold → "rotate"
@@ -77,29 +88,36 @@ class SmolVLAAdapter:
     def __init__(
         self,
         device: str = "auto",
-        dtype: torch.dtype = torch.float16,
-        model_name: str = "lerobot/smolvla-base",
+        model_name: str = "lerobot/smolvla_base",
         warmup: bool = True,
     ):
-        from lerobot.common.policies.smolvla.modeling_smolvla import SmolVLAPolicy
-        from lerobot.common.policies.smolvla.configuration_smolvla import SmolVLAConfig
+        from lerobot.configs.types import FeatureType
+        from lerobot.policies.factory import make_pre_post_processors
+        from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = device
-        self.dtype  = dtype
+        self.label  = model_name.split("/")[-1]
 
-        logger.info(f"[SmolVLA] Loading {model_name} on {device} ({dtype})…")
+        logger.info(f"[SmolVLA] Loading {model_name} on {device}…")
         t0 = time.time()
-
-        cfg    = SmolVLAConfig.from_pretrained(model_name)
-        self.policy = SmolVLAPolicy.from_pretrained(
+        self.policy = SmolVLAPolicy.from_pretrained(model_name).to(device).eval()
+        self.preprocess, self.postprocess = make_pre_post_processors(
+            self.policy.config,
             model_name,
-            config=cfg,
-            torch_dtype=dtype,
-        ).to(device).eval()
-
+            preprocessor_overrides={"device_processor": {"device": device}},
+        )
         logger.info(f"[SmolVLA] Loaded in {time.time()-t0:.1f}s")
+
+        feats = self.policy.config.input_features
+        self.image_feats = {k: tuple(f.shape) for k, f in feats.items() if f.type == FeatureType.VISUAL}
+        self.state_feats = {k: tuple(f.shape) for k, f in feats.items() if f.type == FeatureType.STATE}
+        act = [f for f in self.policy.config.output_features.values() if f.type == FeatureType.ACTION]
+        self.action_dim = int(act[0].shape[0]) if act else None
+        logger.info(f"[SmolVLA] Cameras: {self.image_feats}")
+        logger.info(f"[SmolVLA] State:   {self.state_feats}")
+        logger.info(f"[SmolVLA] Action dim: {self.action_dim}")
 
         if warmup:
             self._warmup()
@@ -115,59 +133,54 @@ class SmolVLAAdapter:
         """
         Generate a MARSAI nav directive from a camera frame + task description.
 
-        Parameters
-        ----------
-        image_path        : path to current camera frame (jpg/png); if None,
-                            a blank frame is used (obs-less ablation mode)
+        image_path        : path to a camera frame (jpg/png) on THIS host; None
+                            or missing -> blank gray frame
         task_instruction  : natural-language task description from orchestrator
         context           : dict with keys: current_pose, next_waypoints,
                             obstacle_dist_m, detected
 
-        Returns
-        -------
-        dict with keys: action, confidence, reason, vla_raw
-            action     : "move" | "rotate" | "stop" | "report"
-            confidence : float 0–1
-            reason     : human-readable explanation
-            vla_raw    : raw SmolVLA action vector (list[float])
+        Returns a dict with keys: action, confidence, reason, vla_raw
+        (normalised action), vla_unnorm, latency_ms.
         """
-        obs    = self._build_obs(image_path, task_instruction)
-        t0     = time.time()
+        obs = self._build_obs(image_path, task_instruction)
+        t0  = time.time()
 
-        with torch.no_grad():
-            raw_action = self.policy.select_action(obs)
+        with torch.inference_mode():
+            # select_action keeps a queue of 50 future actions from one chunk;
+            # reset so every decision point is answered fresh for ITS prompt.
+            self.policy.reset()
+            batch      = self.preprocess(obs)
+            norm_act   = self.policy.select_action(batch)
+            unnorm_act = self.postprocess(norm_act.clone())
 
         latency_ms = (time.time() - t0) * 1000
         logger.debug(f"[SmolVLA] Inference {latency_ms:.1f} ms")
 
-        # raw_action is a tensor of shape (7,) or (1, 7)
-        action_vec = raw_action.squeeze().cpu().float().numpy()
+        action_vec = norm_act.squeeze().detach().cpu().float().numpy()
         directive  = self._map_action(action_vec, context, latency_ms)
+        directive["vla_unnorm"] = (
+            torch.as_tensor(unnorm_act).squeeze().detach().cpu().float().numpy().tolist()
+        )
         return directive
 
     # ── Internal ──────────────────────────────────────────────────────────────
 
     def _build_obs(self, image_path: Optional[str], instruction: str) -> dict:
-        """Build the observation dict SmolVLA expects."""
+        """Observation dict keyed exactly as the checkpoint's input_features."""
         if image_path and Path(image_path).exists():
-            img = Image.open(image_path).convert("RGB").resize((224, 224))
+            img = Image.open(image_path).convert("RGB")
         else:
-            # Blank frame for obs-less / LiDAR-only scenarios
             img = Image.new("RGB", (224, 224), color=(128, 128, 128))
 
-        img_tensor = (
-            torch.from_numpy(np.array(img))
-            .permute(2, 0, 1)
-            .float()
-            .div(255.0)
-            .unsqueeze(0)
-            .to(self.device, self.dtype)
-        )
-
-        return {
-            "observation.image":    img_tensor,
-            "observation.language_instruction": [instruction],
-        }
+        obs = {}
+        for key, shape in self.image_feats.items():
+            h, w = (shape[1], shape[2]) if len(shape) == 3 else (224, 224)
+            arr = np.array(img.resize((w, h)), dtype=np.float32) / 255.0
+            obs[key] = torch.from_numpy(arr).permute(2, 0, 1).contiguous()   # (C,H,W) in [0,1]
+        for key, shape in self.state_feats.items():
+            obs[key] = torch.zeros(shape, dtype=torch.float32)
+        obs["task"] = instruction
+        return obs
 
     def _map_action(
         self, action_vec: np.ndarray, context: dict, latency_ms: float
@@ -180,9 +193,12 @@ class SmolVLAAdapter:
         grounding changes *what* action is chosen, not whether the mapping is
         sophisticated.
         """
-        x_vel   = float(action_vec[ACTION_X_IDX])   if len(action_vec) > ACTION_X_IDX   else 0.0
-        yaw_vel = float(action_vec[ACTION_YAW_IDX]) if len(action_vec) > ACTION_YAW_IDX else 0.0
-        gripper = float(action_vec[ACTION_CONF_IDX]) if len(action_vec) > ACTION_CONF_IDX else 0.0
+        action_vec = np.atleast_1d(action_vec)
+        n       = len(action_vec)
+        yaw_idx = ACTION_YAW_IDX if n > 6 else max(n - 2, 0)
+        x_vel   = float(action_vec[ACTION_X_IDX]) if n > ACTION_X_IDX else 0.0
+        yaw_vel = float(action_vec[yaw_idx])      if n > 1 else 0.0
+        gripper = float(action_vec[-1])           if n > 0 else 0.0
 
         # Confidence proxy: shift gripper from [-1,1] to [0,1]
         confidence = float(np.clip((gripper + 1.0) * CONF_SCALE, 0.0, 1.0))
@@ -225,7 +241,10 @@ class SmolVLAAdapter:
         """Dummy forward pass to compile kernels and avoid first-call latency spike."""
         logger.info("[SmolVLA] Running warmup pass…")
         try:
-            self.predict(None, "warmup", {})
-            logger.info("[SmolVLA] Warmup complete.")
-        except Exception as e:
-            logger.warning(f"[SmolVLA] Warmup failed (non-fatal): {e}")
+            out = self.predict(None, "warmup", {})
+            logger.info(f"[SmolVLA] Warmup complete. Sample vla_raw: {out['vla_raw']}")
+        except Exception:
+            # A failed warmup means every /generate would fail too: stop here
+            # with the traceback instead of serving a broken model.
+            logger.error("[SmolVLA] Warmup FAILED — fix this before running trials.", exc_info=True)
+            raise
