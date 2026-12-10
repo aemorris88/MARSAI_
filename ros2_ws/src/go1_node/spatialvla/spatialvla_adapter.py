@@ -11,7 +11,7 @@ adds Ego3D position encoding and "adaptive action grids", so it reasons about
 whose navigation is 3D waypoint following, whereas SmolVLA is the ground-robot
 baseline.
 
-Hardware target: HiPerGator A100 (bfloat16 weights are ~8-9 GB). It does NOT
+Hardware target: one HiPerGator GPU (L4 24 GB is enough) (bfloat16 weights are ~8-9 GB). It does NOT
 fit comfortably next to Ollama on the 4060 Ti, so run it on the cluster and
 tunnel port 8003 back (see README.md).
 
@@ -266,7 +266,8 @@ class SpatialVLAAdapter:
         t0 = time.time()
         self.processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
         self.model = (
-            AutoModel.from_pretrained(model_name, trust_remote_code=True, torch_dtype=torch_dtype)
+            AutoModel.from_pretrained(model_name, trust_remote_code=True, torch_dtype=torch_dtype,
+                                  low_cpu_mem_usage=True)  # job RAM is capped at 15 GB
             .eval()
             .to(device)
         )

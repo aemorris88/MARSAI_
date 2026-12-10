@@ -14,7 +14,7 @@ Servers (start whichever you want to compare; missing ones are reported as
 connection errors and excluded from accuracy):
     Nano        python3 llm_bridge/local_nano/nano_server.py                      # 8001
     SmolVLA     python3 ros2_ws/src/go1_node/smolvla/smolvla_server.py            # 8002
-    SpatialVLA  python3 ros2_ws/src/drone_node/spatialvla/spatialvla_server.py    # 8003
+    SpatialVLA  python3 ros2_ws/src/go1_node/spatialvla/spatialvla_server.py    # 8003
                 (on HiPerGator, reached through an SSH tunnel — see README)
 
 Usage
